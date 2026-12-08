@@ -1,4 +1,5 @@
-﻿using System;
+﻿#nullable enable
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -9,6 +10,7 @@ using System.Net.Http;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using HtmlAgilityPack;
@@ -59,10 +61,15 @@ namespace LAB04.Bai04
                 Timeout = TimeSpan.FromSeconds(15)
             };
 
-            client.DefaultRequestHeaders.UserAgent.ParseAdd(
+            client.DefaultRequestHeaders.TryAddWithoutValidation(
+                "User-Agent",
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36");
-            client.DefaultRequestHeaders.Accept.ParseAdd("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-            client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7");
+            client.DefaultRequestHeaders.TryAddWithoutValidation(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+            client.DefaultRequestHeaders.TryAddWithoutValidation(
+                "Accept-Language",
+                "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7");
 
             return client;
         }
@@ -107,12 +114,13 @@ namespace LAB04.Bai04
                 if (cached != null && cached.Count > 0)
                 {
                     movies = cached;
-                    result.Message = $"Mạng/Web không khả dụng ({ex.Message}). Đã nạp {movies.Count} phim từ file movies.json đã lưu.";
+                    PatchMissingFallbackPosters(movies);
+                    result.Message = $"Web không khả dụng ({ex.Message}). Đã nạp {movies.Count} phim từ movies.json.";
                 }
                 else
                 {
                     movies = GetFallbackSampleMovies();
-                    result.Message = $"Không thể kết nối trực tiếp tới betacinemas.vn ({ex.Message}). Đã tạo dữ liệu dự phòng và lưu vào movies.json.";
+                    result.Message = $"Không thể kết nối betacinemas.vn ({ex.Message}). Đã nạp dữ liệu dự phòng và lưu movies.json.";
                 }
             }
 
@@ -126,7 +134,7 @@ namespace LAB04.Bai04
 
                 Movie movie = movies[i];
                 int percent = 45 + (int)Math.Round(((i + 1) / (double)total) * 53);
-                progress?.Report(new CrawlProgress(percent, $"Đang tải banner ({i + 1}/{total}): {movie.Title}"));
+                progress?.Report(new CrawlProgress(percent, $"Đang tải poster ({i + 1}/{total}): {movie.Title}"));
 
                 Image poster = await DownloadPosterSafeAsync(movie.PosterUrl, movie.Title, cancellationToken);
                 result.Posters[movie.Id] = poster;
@@ -137,9 +145,23 @@ namespace LAB04.Bai04
             return result;
         }
 
+        private static void PatchMissingFallbackPosters(List<Movie> cachedMovies)
+        {
+            var sampleMap = GetFallbackSampleMovies()
+                .ToDictionary(m => m.Title, m => m.PosterUrl, StringComparer.OrdinalIgnoreCase);
+
+            foreach (var movie in cachedMovies)
+            {
+                if (string.IsNullOrWhiteSpace(movie.PosterUrl) &&
+                    sampleMap.TryGetValue(movie.Title, out string? fallbackPoster))
+                {
+                    movie.PosterUrl = fallbackPoster;
+                }
+            }
+        }
+
         private List<Movie> ParseMoviesFromHtml(string html)
         {
-            // FIX LỖI CS0104: Chỉ định rõ HtmlAgilityPack.HtmlDocument để không trùng với System.Windows.Forms.HtmlDocument
             var doc = new HtmlAgilityPack.HtmlDocument();
             doc.LoadHtml(html);
 
@@ -154,10 +176,7 @@ namespace LAB04.Bai04
                 linkNodes = doc.DocumentNode.SelectNodes("//a[contains(@href, 'chi-tiet-phim')]");
             }
 
-            if (linkNodes == null)
-            {
-                return movies;
-            }
+            if (linkNodes == null) return movies;
 
             int index = 0;
             foreach (HtmlNode link in linkNodes)
@@ -196,24 +215,33 @@ namespace LAB04.Bai04
         private static HtmlNode FindMovieCardContainer(HtmlNode linkNode)
         {
             HtmlNode? current = linkNode.ParentNode;
+            HtmlNode? bestContainer = linkNode.ParentNode ?? linkNode;
             int depth = 0;
 
-            while (current != null && depth < 6)
+            while (current != null && depth < 8)
             {
-                bool hasImage = current.SelectSingleNode(".//img") != null;
                 var distinctLinks = current.SelectNodes(".//a[contains(@href, 'chi-tiet-phim')]")
                     ?.Select(n => n.GetAttributeValue("href", ""))
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .Count() ?? 0;
 
-                if (hasImage && distinctLinks == 1) return current;
                 if (distinctLinks > 1) break;
+
+                if (distinctLinks == 1)
+                {
+                    bestContainer = current;
+                    // Chỉ dừng khi đã tìm thấy container có chứa poster THẬT (không phải icon vé)
+                    if (!string.IsNullOrWhiteSpace(ExtractPosterUrl(current)))
+                    {
+                        return current;
+                    }
+                }
 
                 current = current.ParentNode;
                 depth++;
             }
 
-            return linkNode.ParentNode ?? linkNode;
+            return bestContainer;
         }
 
         private static string ExtractTitle(HtmlNode cardNode, HtmlNode fallbackLink)
@@ -233,28 +261,64 @@ namespace LAB04.Bai04
             return NormalizeWhitespace(WebUtility.HtmlDecode(rawTitle));
         }
 
+        private static bool IsInvalidPosterUrl(string src)
+        {
+            if (string.IsNullOrWhiteSpace(src)) return true;
+            string lower = src.ToLowerInvariant();
+            return lower.StartsWith("data:") ||
+                   lower.Contains("icon-ticket") ||
+                   lower.Contains("ticket-icon") ||
+                   lower.Contains("/icons/") ||
+                   lower.Contains("label") ||
+                   lower.Contains("sticker") ||
+                   lower.Contains("logo");
+        }
+
         private static string ExtractPosterUrl(HtmlNode cardNode)
         {
+            string fallbackCandidate = string.Empty;
             var images = cardNode.SelectNodes(".//img");
-            if (images == null) return string.Empty;
-
-            foreach (HtmlNode img in images)
+            if (images != null)
             {
-                string src = img.GetAttributeValue("src", string.Empty);
-                if (string.IsNullOrWhiteSpace(src) || src.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
-                    src = img.GetAttributeValue("data-src", string.Empty);
-
-                if (string.IsNullOrWhiteSpace(src))
-                    src = img.GetAttributeValue("data-original", string.Empty);
-
-                if (string.IsNullOrWhiteSpace(src) ||
-                    src.Contains("/icons/", StringComparison.OrdinalIgnoreCase) ||
-                    src.Contains("label", StringComparison.OrdinalIgnoreCase))
+                foreach (HtmlNode img in images)
                 {
-                    continue;
-                }
+                    string src = img.GetAttributeValue("data-src", string.Empty);
+                    if (string.IsNullOrWhiteSpace(src))
+                        src = img.GetAttributeValue("data-original", string.Empty);
+                    if (string.IsNullOrWhiteSpace(src))
+                        src = img.GetAttributeValue("src", string.Empty);
 
-                return ResolveUrl(BaseHost, WebUtility.HtmlDecode(src).Trim());
+                    if (IsInvalidPosterUrl(src)) continue;
+
+                    string resolved = ResolveUrl(BaseHost, WebUtility.HtmlDecode(src).Trim());
+
+                    // Ưu tiên ảnh poster thật nằm trong thư mục media/film của Beta Cinemas
+                    if (resolved.Contains("media/film", StringComparison.OrdinalIgnoreCase) ||
+                        resolved.Contains("files/media", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return resolved;
+                    }
+
+                    if (string.IsNullOrEmpty(fallbackCandidate))
+                    {
+                        fallbackCandidate = resolved;
+                    }
+                }
+            }
+
+            if (!string.IsNullOrEmpty(fallbackCandidate))
+                return fallbackCandidate;
+
+            // Dự phòng: trường hợp web đặt poster qua CSS background-image
+            var styledNode = cardNode.SelectSingleNode(".//*[@style[contains(., 'background-image')]]");
+            if (styledNode != null)
+            {
+                string style = styledNode.GetAttributeValue("style", string.Empty);
+                var match = Regex.Match(style, @"url\(['""]?(.*?)['""]?\)");
+                if (match.Success && !IsInvalidPosterUrl(match.Groups[1].Value))
+                {
+                    return ResolveUrl(BaseHost, WebUtility.HtmlDecode(match.Groups[1].Value).Trim());
+                }
             }
 
             return string.Empty;
@@ -292,17 +356,41 @@ namespace LAB04.Bai04
             {
                 try
                 {
-                    byte[] bytes = await _http.GetByteArrayAsync(posterUrl, token);
-                    if (bytes.Length > 0)
+                    string safeUrl = posterUrl.Trim().Replace(" ", "%20");
+
+                    if (safeUrl.StartsWith("//"))
+                        safeUrl = "https:" + safeUrl;
+                    else if (safeUrl.StartsWith("/"))
+                        safeUrl = BaseHost.TrimEnd('/') + safeUrl;
+
+                    using var req = new HttpRequestMessage(HttpMethod.Get, safeUrl);
+                    req.Headers.TryAddWithoutValidation("Accept", "image/jpeg, image/png, image/*;q=0.8");
+                    req.Headers.Referrer = new Uri(BaseHost);
+
+                    if (safeUrl.Contains("wikimedia.org", StringComparison.OrdinalIgnoreCase))
                     {
-                        using var ms = new MemoryStream(bytes);
-                        using var temp = Image.FromStream(ms);
-                        return new Bitmap(temp);
+                        req.Headers.TryAddWithoutValidation("User-Agent", "LAB04BetaCinemaApp/1.0 (https://betacinemas.vn; educational-project)");
+                    }
+                    else
+                    {
+                        req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+                    }
+
+                    using HttpResponseMessage resp = await _http.SendAsync(req, token);
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        byte[] bytes = await resp.Content.ReadAsByteArrayAsync(token);
+                        if (bytes.Length > 0)
+                        {
+                            using var ms = new MemoryStream(bytes);
+                            using var temp = Image.FromStream(ms);
+                            return new Bitmap(temp);
+                        }
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // Dùng poster dự phòng bên dưới
+                    System.Diagnostics.Debug.WriteLine($"[Poster Fallback] {movieTitle} ({posterUrl}): {ex.Message}");
                 }
             }
 
@@ -389,7 +477,7 @@ namespace LAB04.Bai04
                     Id = 1,
                     Title = "Lật Mặt 7: Một Điều Ước",
                     DetailUrl = "https://betacinemas.vn/phim.htm",
-                    PosterUrl = "",
+                    PosterUrl = "https://upload.wikimedia.org/wikipedia/vi/d/d4/%C3%81p_ph%C3%ADch_ch%C3%ADnh_th%E1%BB%A9c_L%E1%BA%ADt_m%E1%BA%B7t_7.jpg",
                     Genre = "Tâm lý, Gia đình",
                     Duration = "138 phút",
                     StandardPrice = 70000m,
@@ -400,7 +488,7 @@ namespace LAB04.Bai04
                     Id = 2,
                     Title = "Đào, Phở và Piano",
                     DetailUrl = "https://betacinemas.vn/phim.htm",
-                    PosterUrl = "",
+                    PosterUrl = "https://upload.wikimedia.org/wikipedia/vi/2/29/%C3%81p_ph%C3%ADch_%C4%90%C3%A0o%2C_ph%E1%BB%9F_v%C3%A0_piano.jpg",
                     Genre = "Lịch sử, Tâm lý",
                     Duration = "100 phút",
                     StandardPrice = 45000m,
@@ -411,7 +499,7 @@ namespace LAB04.Bai04
                     Id = 3,
                     Title = "Mai",
                     DetailUrl = "https://betacinemas.vn/phim.htm",
-                    PosterUrl = "",
+                    PosterUrl = "https://upload.wikimedia.org/wikipedia/vi/3/36/Mai_2024_poster.jpg",
                     Genre = "Tình cảm, Tâm lý",
                     Duration = "131 phút",
                     StandardPrice = 100000m,
@@ -422,7 +510,7 @@ namespace LAB04.Bai04
                     Id = 4,
                     Title = "Cái Giá Của Hạnh Phúc",
                     DetailUrl = "https://betacinemas.vn/phim.htm",
-                    PosterUrl = "",
+                    PosterUrl = "https://upload.wikimedia.org/wikipedia/vi/f/fb/C%C3%A1i_gi%C3%A1_c%E1%BB%A7a_h%E1%BA%A1nh_ph%C3%BAc.jpg",
                     Genre = "Tâm lý, Gia đình",
                     Duration = "115 phút",
                     StandardPrice = 90000m,
