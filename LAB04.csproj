@@ -10,7 +10,6 @@
 
   <ItemGroup>
     <Folder Include="Bai05\" />
-    <Folder Include="Bai06\" />
     <Folder Include="Bai07\" />
   </ItemGroup>
 

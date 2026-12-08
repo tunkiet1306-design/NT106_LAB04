@@ -16,7 +16,7 @@ namespace LAB04.Bai07
 {
     public partial class Bai07 : Form
     {
-        // Hệ thống API công khai: DummyJSON (https://dummyjson.com - tác giả Muhammad Ovi)
+        // Hệ thống API công khai: DummyJSON
         private const string UrlDangKy = "https://dummyjson.com/users/add";
         private const string UrlDangNhap = "https://dummyjson.com/auth/login";
         private const string UrlThongTinUser = "https://dummyjson.com/auth/me";
